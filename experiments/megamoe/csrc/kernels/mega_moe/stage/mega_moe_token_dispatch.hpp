@@ -19,6 +19,7 @@
  */
 
 #include "../common/mega_moe_utils.hpp"
+#include "../common/mega_moe_combine_policy.hpp"
 #include "csrc/kernels/common/mega_moe_peer_rows.hpp"
 #include "mega_moe_token_quant.hpp"
 #include "mega_moe_count_arrival.hpp"
@@ -446,32 +447,17 @@ __aicore__ inline void DispatchPeerBalancedRows(const TokenDispatchConfig& conte
                          static_cast<int32_t>(coreRange.localExpertRowEnd));
 }
 
-/*
- * Dispatch 唯一执行入口：搬运调用方给定的左闭右开专家 token 范围，并发布 GMM1 tile ready。
- * 调用方负责提前规划范围、推进 WAVE/专家位置以及在必要时恢复 prefix；本函数只做范围裁剪、AIV1 分工、
- * 专家/source-rank 拆段和数据发送。共享底层搬运与同步，仅 W4 非量化 token 路径选择 peer 均衡落位。
- */
-template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
-          bool PeerBalanced = false>
-__aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
-                                          const BlockJobContext& blockJob, const MoeSyncWorkspaceLayout& syncLayout,
-                                          const Params& params, GM_ADDR* winRankAddr,
-                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range)
+// 计算当前物理核在指定专家 token 范围内的左闭右开全局行区间；无行可做时返回 false。
+__aicore__ inline bool CalcDispatchCoreRowRange(const TokenDispatchConfig& context, const BlockJobContext& blockJob,
+                                                const ExpertTokenRange& range, uint32_t& coreGlobalRowBegin,
+                                                uint32_t& coreGlobalRowEnd)
 {
-    if constexpr (g_coreType == AIC) {
-        return;
-    }
-    if (GetSubBlockIdx() != 1U || blockJob.totalJobs == 0U) {
-        return;
-    }
-
-    // maxOutputSize 是 Dispatch workspace 的硬边界，先统一裁剪再做分核。
     uint32_t dispatchGlobalRowBegin = static_cast<uint32_t>(
         range.begin.globalTokenIndex < context.maxOutputSize ? range.begin.globalTokenIndex : context.maxOutputSize);
     uint32_t dispatchGlobalRowEnd = static_cast<uint32_t>(
         range.end.globalTokenIndex < context.maxOutputSize ? range.end.globalTokenIndex : context.maxOutputSize);
     if (dispatchGlobalRowEnd <= dispatchGlobalRowBegin) {
-        return;
+        return false;
     }
 
     uint32_t dispatchRowCount = dispatchGlobalRowEnd - dispatchGlobalRowBegin;
@@ -479,10 +465,70 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
     WorkRange ownedRange =
         GetRotatedBalancedTokenRange(dispatchRowCount, blockJob.jobIndex, blockJob.totalJobs, dispatchGlobalRowBegin);
     if (ownedRange.count == 0U) {
+        return false;
+    }
+    coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start;
+    coreGlobalRowEnd = coreGlobalRowBegin + ownedRange.count;
+    return true;
+}
+
+// 计算 Wave 0 首批 `cores` 个 AIC 任务（GemmIdentityBlockSwizzle<3, 0>）依赖的连续全局行前缀终点。
+template <typename ActivationType, uint32_t PipelineTileM>
+__aicore__ inline uint32_t GetStartupDispatchRowEnd(const TokenDispatchConfig& context,
+                                                    const MoeStageCommonConfig& common, const BlockJobContext& job,
+                                                    TokenDispatchScratch<ActivationType>& scratch,
+                                                    const ExpertTokenRange& range, uint32_t gmm1TilesPerMGroup)
+{
+    const uint32_t stopExpert = range.end.expertIdx + (range.end.tokenIndexInExpert != 0U ? 1U : 0U);
+    uint64_t precedingTiles = 0U;
+    uint64_t priorityEnd = range.begin.globalTokenIndex;
+    for (uint32_t expert = range.begin.expertIdx; expert < stopExpert && expert < common.moeExpertPerRank; ++expert) {
+        const uint32_t begin =
+            expert == 0U ? 0U : static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue(expert * common.worldSize - 1U));
+        const uint32_t end =
+            static_cast<uint32_t>(scratch.cumsumInfoTensor.GetValue((expert + 1U) * common.worldSize - 1U));
+        const uint32_t partBegin = expert == range.begin.expertIdx ? range.begin.tokenIndexInExpert : 0U;
+        const uint32_t partEnd =
+            (expert == range.end.expertIdx && range.end.tokenIndexInExpert != 0U) ? range.end.tokenIndexInExpert
+                                                                                  : (end - begin);
+        if (partEnd <= partBegin) {
+            continue;
+        }
+        const uint32_t groups = GetMGroupCountForRows(partEnd - partBegin, PipelineTileM);
+        for (uint32_t group = 0U; group < groups; ++group) {
+            if (!IsStartupGmm1Group(group, groups, gmm1TilesPerMGroup, precedingTiles, job.totalJobs)) {
+                return static_cast<uint32_t>(priorityEnd < context.maxOutputSize ? priorityEnd : context.maxOutputSize);
+            }
+            const uint64_t groupEnd =
+                static_cast<uint64_t>(partBegin) + (static_cast<uint64_t>(group) + 1U) * PipelineTileM;
+            priorityEnd = static_cast<uint64_t>(begin) + (groupEnd < partEnd ? groupEnd : partEnd);
+        }
+        precedingTiles += static_cast<uint64_t>(groups) * gmm1TilesPerMGroup;
+    }
+    return static_cast<uint32_t>(priorityEnd < context.maxOutputSize ? priorityEnd : context.maxOutputSize);
+}
+
+// 搬运显式指定的全局行区间 [coreGlobalRowBegin, coreGlobalRowEnd)，并按实际覆盖行数发布 GMM1 tile ready。
+// 调用方（AIV1 主路径或 A8W8 Wave 0 启动期协作 AIV0）须保证行区间互不相交且 cumsumInfoTensor 已就绪。
+template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
+          bool PeerBalanced = false>
+__aicore__ inline void DispatchExplicitRows(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                            const MoeSyncWorkspaceLayout& syncLayout, const Params& params,
+                                            GM_ADDR* winRankAddr, TokenDispatchScratch<ActivationType>& scratch,
+                                            const ExpertTokenRange& range, uint32_t coreGlobalRowBegin,
+                                            uint32_t coreGlobalRowEnd)
+{
+    if constexpr (g_coreType == AIC) {
         return;
     }
-    uint32_t coreGlobalRowBegin = dispatchGlobalRowBegin + ownedRange.start;
-    uint32_t coreGlobalRowEnd = coreGlobalRowBegin + ownedRange.count;
+    if (coreGlobalRowEnd <= coreGlobalRowBegin) {
+        return;
+    }
+
+    uint32_t dispatchGlobalRowBegin = static_cast<uint32_t>(
+        range.begin.globalTokenIndex < context.maxOutputSize ? range.begin.globalTokenIndex : context.maxOutputSize);
+    uint32_t dispatchGlobalRowEnd = static_cast<uint32_t>(
+        range.end.globalTokenIndex < context.maxOutputSize ? range.end.globalTokenIndex : context.maxOutputSize);
 
     // end 位于专家内部时需要包含该专家；恰好位于专家边界时 end.expertIdx 已指向下一专家。
     uint32_t lastExpertExclusive = range.end.expertIdx + (range.end.tokenIndexInExpert == 0U ? 0U : 1U);
@@ -524,6 +570,34 @@ __aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, co
             }
         }
     }
+}
+
+/*
+ * Dispatch 唯一执行入口：搬运调用方给定的左闭右开专家 token 范围，并发布 GMM1 tile ready。
+ * 调用方负责提前规划范围、推进 WAVE/专家位置以及在必要时恢复 prefix；本函数只做范围裁剪、AIV1 分工、
+ * 专家/source-rank 拆段和数据发送。共享底层搬运与同步，仅 W4 非量化 token 路径选择 peer 均衡落位。
+ */
+template <typename ActivationType, typename QuantScaleType, uint32_t PipelineTileM, bool TopkWeightsPrefetch,
+          bool PeerBalanced = false>
+__aicore__ inline void DispatchTokenRange(const TokenDispatchConfig& context, const MoeStageCommonConfig& common,
+                                          const BlockJobContext& blockJob, const MoeSyncWorkspaceLayout& syncLayout,
+                                          const Params& params, GM_ADDR* winRankAddr,
+                                          TokenDispatchScratch<ActivationType>& scratch, const ExpertTokenRange& range)
+{
+    if constexpr (g_coreType == AIC) {
+        return;
+    }
+    if (GetSubBlockIdx() != 1U || blockJob.totalJobs == 0U) {
+        return;
+    }
+
+    uint32_t coreGlobalRowBegin = 0U;
+    uint32_t coreGlobalRowEnd = 0U;
+    if (!CalcDispatchCoreRowRange(context, blockJob, range, coreGlobalRowBegin, coreGlobalRowEnd)) {
+        return;
+    }
+    DispatchExplicitRows<ActivationType, QuantScaleType, PipelineTileM, TopkWeightsPrefetch, PeerBalanced>(
+        context, common, syncLayout, params, winRankAddr, scratch, range, coreGlobalRowBegin, coreGlobalRowEnd);
 }
 
 template <typename ActivationType>

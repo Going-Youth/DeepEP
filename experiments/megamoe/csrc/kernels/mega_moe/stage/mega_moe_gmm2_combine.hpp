@@ -26,6 +26,7 @@
 #include "tensor_api/tensor.h"
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../common/mega_moe_combine_policy.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../common/mega_moe_mxfp8_utils.hpp"
 #include "../mc2_common/mc2_kernel_utils.hpp"
@@ -601,6 +602,14 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
                                          uint32_t startLoopIdx, uint32_t tileNum)
 {
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
+        int32_t expectedReadySequence = gmTileSequence + 1;
+        gmTileSequence = expectedReadySequence;
+        if (gmmAddrInfo.combinePrefix) {
+            const uint16_t owner = CombinePrefixOwner((*gmmAddrInfo.combineOrdinal)++, gmmAddrInfo.combineWaveTiles);
+            if (owner != GetSubBlockIdx()) {
+                continue;
+            }
+        }
         auto blockCoord = scheduler.GetBlockCoord(loopIdx);
         auto actualShape = scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
@@ -608,7 +617,6 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
         AscendTimerTileScope tileTimer(gmmAddrInfo.timer, AscendTimer::AIV_COMBINE, mLoc, nLoc,
                                        Get<M_VALUE>(actualShape));
 
-        int32_t expectedReadySequence = gmTileSequence + 1;
         {
             AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_COMBINE_WAIT);
             WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
@@ -635,7 +643,6 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
                                                                     L1_TILE_N, params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
-        gmTileSequence = expectedReadySequence;
     }
 }
 
@@ -761,7 +768,7 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
                 gmTileSequence);
         }
     } else if constexpr (NotifyCombineTileReady) {
-        if (GetSubBlockIdx() == 1U) {
+        if (GetSubBlockIdx() == 1U || (GetSubBlockIdx() == 0U && gmmAddrInfo.combinePrefix)) {
             using MakeLayoutC = typename KernelConfig::MakeLayoutC;
             CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
                                                      *gmTileSequence, config, startLoopIdx, tileNum);

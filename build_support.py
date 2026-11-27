@@ -294,6 +294,9 @@ def build_configuration(environment=None):
     forward_schedule = env.get("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE", "0")
     if forward_schedule not in ("0", "1"):
         raise RuntimeError("DEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE must be 0 or 1")
+    w8a8_aiv0_coop = env.get("DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP", "1")
+    if w8a8_aiv0_coop not in ("0", "1"):
+        raise RuntimeError("DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP must be 0 or 1")
     ep_gmm_fused = enabled("DEEPEP_BUILD_EP_GMM_FUSED", env)
     lineinfo = ep_gmm_fused and enabled("DEEPEP_LINEINFO", env)
     result = {"arch": "Ascend950", "python": sys.version, "machine": platform.machine()}
@@ -372,6 +375,7 @@ def build_configuration(environment=None):
         "enabled": megamoe_enabled,
         "timer": timer == "ON",
         "bf16_forward_schedule": forward_schedule,
+        "w8a8_aiv0_coop": w8a8_aiv0_coop,
     }
     if megamoe_enabled:
         catlass = Path(env.get("CATLASS_ROOT", str(ROOT / "third-party/catlass")))
@@ -599,6 +603,7 @@ class CMakeBuild(build_ext):
             f"-DDEEPEP_MEGAMOE_TIMER={'ON' if megamoe.get('timer', False) else 'OFF'}",
             f"-DCATLASS_ROOT={configuration.get('CATLASS_ROOT', '')}",
             f"-DDEEPEP_MEGAMOE_BF16_FORWARD_SCHEDULE={megamoe.get('bf16_forward_schedule', '0')}",
+            f"-DDEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP={megamoe.get('w8a8_aiv0_coop', '1')}",
             f"-DDEEPEP_BUILD_EP_GMM_FUSED={'ON' if ep_gmm_fused else 'OFF'}",
             f"-DCMAKE_INSTALL_PREFIX={destination}",
         ]

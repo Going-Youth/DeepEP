@@ -231,6 +231,10 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else if (vecSetSyncCom != 0) {
             WaitForVector();
         }
+        if (gmmAddrInfo.aiv0UbReleasePending != nullptr && *gmmAddrInfo.aiv0UbReleasePending) {
+            WaitUntilGmFlagAtLeast(gmmAddrInfo.aiv0UbReleaseFlag, gmmAddrInfo.aiv0UbReleaseExpected);
+            *gmmAddrInfo.aiv0UbReleasePending = false;
+        }
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
             blockMmad, config, workSet.gmB, workSet.gmScaleB, workSet.gmBias, actualShape, nLoc, kLoc, gmBlockA,

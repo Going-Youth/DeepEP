@@ -11,8 +11,17 @@
 
 // peermem 窗口的布局与尺寸（含 HOST_DEVICE / GM_ADDR 宏与基础 include）。
 #include "mega_moe_peermem.hpp"
+#include "mega_moe_combine_policy.hpp"
 
 namespace MegaMoeImpl {
+
+HOST_DEVICE bool IsA8W8Aiv0CoopWorkspaceConfig(const MegaMoeTilingData* tilingData)
+{
+    return UsesA8W8Aiv0Coop() && tilingData != nullptr &&
+           tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_GENERAL && tilingData->topoType == TOPO_TYPE_MTE &&
+           tilingData->combineQuantMode == COMBINE_NO_QUANT && tilingData->sharedExpertNum == 0U &&
+           tilingData->topkWeightsPrefetch == 0 && tilingData->scratchWaveSlots == 0U;
+}
 
 constexpr int64_t EXCEPTION_DUMP_REGION_SIZE = 60 * 1024LL;  // 异常dump区
 constexpr int64_t SIZE_INT_8 = 1U;
@@ -61,6 +70,7 @@ struct WorkspaceInfo {
     GM_ADDR flagRoutedFfnDonePtr{nullptr};
     GM_ADDR flagSharedActivationDonePtr{nullptr};
     GM_ADDR flagSharedGmm1DonePtr{nullptr};
+    GM_ADDR flagAiv0UbReleasePtr{nullptr};
     int64_t flagResetElementCount{0};
     // prefetch 软同步 GMM1 tile 状态区的 int32 元素总数（未分配时为 0）。
     int64_t gmm1TileStatusElementCount{0};
@@ -203,20 +213,26 @@ private:
             scratchReleased = base + workspaceSize;
             workspaceSize += uint64_t(tilingData->scratchWaveSlots) * INT_CACHELINE * sizeof(int32_t);
         }
+        if (IsA8W8Aiv0CoopWorkspaceConfig(tilingData)) {
+            // Arch35 W8A8 AIV0->AIC UB 释放信号灯，每物理核独占一条 64B cache line，纳入连续 flag 清零区。
+            flagAiv0UbReleasePtr = base + workspaceSize;
+            workspaceSize += static_cast<int64_t>(tilingData->aicNum) * INT_CACHELINE * SIZE_INT_32;
+        }
         flagResetElementCount = (workspaceSize - flagRegionBeginOffset) / SIZE_INT_32;
 
         // A8W4 / Combine 量化路径的条件 workspace 分配。
         // 以下条件分配与 mega_moe.h 编译期守卫 (ENABLE_A8W4 / ENABLE_A4W4 / CombineQuantMode) 一致，
         // 由 TilingKey 保证同步。
         // W4 Wave-ahead Dispatch 与 layered A8W4 都会跨 Activation 保留 cumsum；Activation 会覆盖对应 UB，
-        // 因此需要逐物理 block 的 GM 备份。A8W8 的 cumsum 常驻 AIV1 UB 并按 wave 连续推进，不需要该备份。
+        // 因此需要逐物理 block 的 GM 备份。A8W8 仅在开启 AIV0 启动期 Dispatch 协作时复用该备份区。
         cumsumInfoPtr = nullptr;
         gmm1MmadResPtr = nullptr;
         gmm2MmadResPtr = nullptr;
         bool activationOverwritesDispatchCumsum =
             tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 ||
             (tilingData->topoType == TOPO_TYPE_MTE && (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4 ||
-                                                       tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ));
+                                                       tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_A4W4_NZ)) ||
+            IsA8W8Aiv0CoopWorkspaceConfig(tilingData);
         if (activationOverwritesDispatchCumsum) {
             // cumsumInfo：逐核备份 cumsum 状态，每核 moeExpertPerRank × epWorldSize 个 int32。
             cumsumInfoPtr = base + workspaceSize;

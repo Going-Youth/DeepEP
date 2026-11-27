@@ -25,6 +25,7 @@
 #include "common/mega_moe_types.hpp"
 #include "common/mega_moe_workspace.hpp"
 #include "common/mega_moe_utils.hpp"
+#include "common/mega_moe_combine_policy.hpp"
 #include "common/mega_moe_exception_dump_policy.hpp"
 #include "epilogue/block_epilogue_activation_mx_quant.hpp"
 #include "stage/mega_moe_token_quant.hpp"
@@ -88,21 +89,36 @@ private:
     __aicore__ inline CombineBufferConfig InitCombineBuffers();
     __aicore__ inline void ProcessSharedExpertGmm1();
     __aicore__ inline void ProcessMoeExpertStages();
+    __aicore__ inline void ProcessMoeExpertStagesImpl(void* persistentMmadContext);
     __aicore__ inline void ProcessSharedExpertGmm2();
     __aicore__ inline void ProcessGmmPipeline();
     __aicore__ inline bool IsSameExpertTokenPosition(const ExpertTokenPosition& currentPosition,
                                                      const ExpertTokenPosition& targetPosition) const;
+    __aicore__ inline ExpertTokenRange PlanDispatchRange(ExpertTokenPosition dispatchPosition) const;
     __aicore__ inline ExpertTokenPosition DispatchNextWave(ExpertTokenPosition& dispatchPosition);
+    __aicore__ inline ExpertTokenPosition DispatchNextWaveWithAssist(ExpertTokenPosition& dispatchPosition);
+    __aicore__ inline void RunDispatchAssistAiv0(const ExpertTokenPosition& waveBeginPosition);
+    __aicore__ inline __gm__ int32_t* Aiv0UbReleaseFlag() const;
+    __aicore__ inline void DrainPendingAiv0UbRelease();
+    __aicore__ inline void CountWaveGmm2Tiles(const ExpertTokenPosition& waveBegin, const ExpertTokenPosition& waveEnd,
+                                              uint32_t startBlockIdx, uint32_t& rawWaveTiles,
+                                              uint32_t& denseWaveTiles) const;
     __aicore__ inline ExpertTokenPosition ProcessGmm1Wave(ExpertTokenPosition& gmm1Position,
                                                           ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
-                                                          GmmRuntimeState& runtimeState);
+                                                          GmmRuntimeState& runtimeState, void* persistentMmadContext);
     __aicore__ inline void AdvanceStartBlockIdxForSkippedGmm1(const ExpertTokenPosition& waveBeginPosition,
                                                               const ExpertTokenPosition& waveEndPosition);
     __aicore__ inline void ProcessGmm2Wave(ExpertTokenPosition& gmm2Position,
                                            const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
                                            GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState,
                                            int32_t& gmm2TileSequence, uint32_t allCoreCombineExpertIndex,
-                                           ExpertLoopState& allCoreCombineExpertState);
+                                           ExpertLoopState& allCoreCombineExpertState, void* persistentMmadContext);
+    __aicore__ inline void RunGmm2AndCombineWave(
+        const ExpertTokenPosition& targetWaveEnd, ExpertTokenPosition& gmm2Position, ExpertLoopState& gmm2ExpertState,
+        GMMAddrInfo& gmm2AddrInfo, int32_t& vecSetSyncCom, int32_t& gmm2TileSequence, uint64_t& gmm2Count,
+        uint32_t& combineBeginExpertIndex, ExpertLoopState& combineExpertState, GMMAddrInfo& combineAddrInfo,
+        const CombineBufferConfig& combineBufferConfig, uint32_t allCoreCombineExpertIndex,
+        ExpertLoopState& allCoreCombineExpertState, void* persistentMmadContext);
     __aicore__ inline void ProcessCombineExperts(uint32_t expertBegin, uint32_t expertEnd,
                                                  ExpertLoopState& combineState, GMMAddrInfo& combineAddrInfo,
                                                  const CombineBufferConfig& bufferConfig,
@@ -145,8 +161,19 @@ private:
     // 共享专家相关成员
     uint32_t sharedExpertNum_ = 0;
     uint32_t moeExpertPerRank_ = 0;
+    // Arch35 W8A8 AIV0->AIV1 协作与滞后调度运行态。
+    bool aiv0CoopConfig_ = false;
+    bool aiv0CoopReachable_ = false;
+    bool aiv0DispatchAssistEnabled_ = false;
+    int32_t aiv0UbReleaseSeq_ = 0;
+    bool aiv0UbReleasePending_ = false;
+    uint32_t combineOrdinal_ = 0U;
 
     static constexpr bool GMM1_INTERLEAVED = IsGmm1Interleaved;
+    using PersistentNdGmmConfig =
+        GmmKernel::Config<false, COMBINE_NO_QUANT, QuantOutType, QuantOutType, bfloat16_t, QuantScaleOutType,
+                          QuantScaleOutType, false, TopkWeightsPrefetch, false, false, GMM1_INTERLEAVED, true>;
+    using PersistentNdBlockMmadContext = GmmKernel::BlockMmadContext<typename PersistentNdGmmConfig::BlockMmad>;
 
     /*
      * AIV1 上 Dispatch 与 Combine 分阶段复用 UB，进入 Combine 前 Dispatch 的动态 ring 已经排空：
@@ -282,6 +309,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Init(
     tokenDispatchConfig_ = CreateTokenDispatchConfig(params_, quantProcessConfig_);
     InitGmmConfigs(dispatchFlagSlotsPerExpert);
     InitTokenUnpermuteConfig();
+    aiv0CoopConfig_ = IsA8W8Aiv0CoopWorkspaceConfig(tilingData);
+    aiv0DispatchAssistEnabled_ = aiv0CoopConfig_ && UsesA8W8DispatchAssistAtRuntime(commonConfig_.tokenNum);
+    aiv0CoopReachable_ =
+        aiv0CoopConfig_ && HasReachableAiv0CoopWork(commonConfig_.tokenNum, worldSize_, commonConfig_.topK,
+                                                    moeExpertPerRank_, tilingData->maxOutputSize, mGroupsPerWave_,
+                                                    gmm2TilesPerMGroup_, tilingData->aicNum);
 
 #if !defined(ASCEND_DEEPEP_DISABLE_MEGA_MOE_EXCEPTION_DUMP)
     gmmLoopCount_ =
@@ -313,6 +346,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     // 与 route batch 无关的固定占用
     uint32_t cumsumInfoTensorSize = Ops::Base::CeilAlign(
         static_cast<int64_t>(worldSize_ * moeExpertPerRank_ * sizeof(int32_t)), static_cast<int64_t>(ALIGN_32));
+    if (params_.workspaceInfo.cumsumInfoPtr != nullptr) {
+        tokenDispatchScratch_.cumsumInfoGlobalTensor.SetGlobalBuffer(
+            reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.cumsumInfoPtr +
+                                              static_cast<uint64_t>(cumsumInfoTensorSize) * countWorkspace_.blockIdx));
+    }
     // compact route 已消除 mask 扫描，只需一份接收 index batch。
     bufferConfig = params_.tilingData->dispatchBufferConfig;
     int32_t routeItemsPerBatch = bufferConfig.routeItemsPerBatch;
@@ -537,27 +575,139 @@ __aicore__ inline bool MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::IsSameE
            currentPosition.tokenIndexInExpert == targetPosition.tokenIndexInExpert;
 }
 
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline __gm__ int32_t* MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Aiv0UbReleaseFlag() const
+{
+    return reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.flagAiv0UbReleasePtr) +
+           static_cast<uint64_t>(blockIdx_) * INT_CACHELINE;
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DrainPendingAiv0UbRelease()
+{
+    if constexpr (g_coreType == AIC) {
+        if (aiv0UbReleasePending_) {
+            WaitUntilGmFlagAtLeast(Aiv0UbReleaseFlag(), aiv0UbReleaseSeq_);
+            aiv0UbReleasePending_ = false;
+        }
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline ExpertTokenRange MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::PlanDispatchRange(
+    ExpertTokenPosition dispatchPosition) const
+{
+    ExpertTokenRange dispatchRange{dispatchPosition, dispatchPosition};
+    uint32_t dispatchWaveMGroupCount = 0U;
+    while (dispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < mGroupsPerWave_) {
+        ExpertTokenRange nextDispatchRange = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
+            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, mGroupsPerWave_,
+            dispatchWaveMGroupCount, dispatchPosition);
+        dispatchPosition = nextDispatchRange.end;
+        dispatchRange.end = nextDispatchRange.end;
+    }
+    return dispatchRange;
+}
+
 // 规划并 Dispatch 紧接着的一个完整 WAVE，返回更新后的全局专家位置。
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchNextWave(
     ExpertTokenPosition& dispatchPosition)
 {
-    ExpertTokenRange dispatchRange{dispatchPosition, dispatchPosition};
-    ExpertTokenPosition plannedDispatchPosition = dispatchPosition;
-    uint32_t dispatchWaveMGroupCount = 0U;
-    while (plannedDispatchPosition.expertIdx < moeExpertPerRank_ && dispatchWaveMGroupCount < mGroupsPerWave_) {
-        ExpertTokenRange nextDispatchRange = PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
-            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, moeExpertPerRank_, mGroupsPerWave_,
-            dispatchWaveMGroupCount, plannedDispatchPosition);
-        plannedDispatchPosition = nextDispatchRange.end;
-        dispatchRange.end = nextDispatchRange.end;
-    }
+    ExpertTokenRange dispatchRange = PlanDispatchRange(dispatchPosition);
     DispatchTokenRange<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
         tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
         g_winRankAddr_, tokenDispatchScratch_, dispatchRange);
     // 整 WAVE 的数据和 ready flag 发布完成后，再提交 Dispatch 进度。
-    dispatchPosition = plannedDispatchPosition;
+    dispatchPosition = dispatchRange.end;
     return dispatchPosition;
+}
+
+// Wave 0 启动期协作（AIV1 侧）：将本核区间与 AIC 首批启动前缀交集的前一半留给 AIV0，AIV1 搬运余下行。
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::DispatchNextWaveWithAssist(
+    ExpertTokenPosition& dispatchPosition)
+{
+    ExpertTokenRange dispatchRange = PlanDispatchRange(dispatchPosition);
+    uint32_t coreBegin = 0U;
+    uint32_t coreEnd = 0U;
+    if (CalcDispatchCoreRowRange(tokenDispatchConfig_, gmmExecutionConfig_.blockJob, dispatchRange, coreBegin,
+                                 coreEnd)) {
+        const uint32_t firstEnd = GetStartupDispatchRowEnd<ActivationType, GMM1_TILE_M>(
+            tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, tokenDispatchScratch_, dispatchRange,
+            gmm1TilesPerMGroup_);
+        const DispatchAssistRows donated = GetDispatchAssistRows(coreBegin, coreEnd, firstEnd);
+        DispatchExplicitRows<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
+            tokenDispatchConfig_, commonConfig_, syncWorkspaceLayout_, params_, g_winRankAddr_, tokenDispatchScratch_,
+            dispatchRange, coreBegin, donated.begin);
+        DispatchExplicitRows<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
+            tokenDispatchConfig_, commonConfig_, syncWorkspaceLayout_, params_, g_winRankAddr_, tokenDispatchScratch_,
+            dispatchRange, donated.end, coreEnd);
+    }
+    dispatchPosition = dispatchRange.end;
+    return dispatchPosition;
+}
+
+// Wave 0 启动期协作（AIV0 侧）：从 GM 恢复 cumsum，协助搬运启动前缀交集前一半，完成后释放 UB 给 AIC。
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunDispatchAssistAiv0(
+    const ExpertTokenPosition& waveBeginPosition)
+{
+    ++aiv0UbReleaseSeq_;
+    PipeBarrier<PIPE_ALL>();
+    ExpertTokenRange dispatchRange = PlanDispatchRange(waveBeginPosition);
+    if (dispatchRange.end.globalTokenIndex > dispatchRange.begin.globalTokenIndex) {
+        const uint32_t rawCountElems = worldSize_ * moeExpertPerRank_;
+        DataCopyPad(tokenDispatchScratch_.cumsumInfoTensor, tokenDispatchScratch_.cumsumInfoGlobalTensor,
+                    {1U, rawCountElems * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U}, {true, 0U, 0U, 0U});
+        SyncFuncStatic<AscendC::HardEvent::MTE2_S, SYNC_EVENT_ID2>();
+        uint32_t coreBegin = 0U;
+        uint32_t coreEnd = 0U;
+        if (CalcDispatchCoreRowRange(tokenDispatchConfig_, gmmExecutionConfig_.blockJob, dispatchRange, coreBegin,
+                                     coreEnd)) {
+            const uint32_t firstEnd = GetStartupDispatchRowEnd<ActivationType, GMM1_TILE_M>(
+                tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, tokenDispatchScratch_, dispatchRange,
+                gmm1TilesPerMGroup_);
+            const DispatchAssistRows donated = GetDispatchAssistRows(coreBegin, coreEnd, firstEnd);
+            DispatchExplicitRows<ActivationType, QuantScaleOutType, GMM1_TILE_M, TopkWeightsPrefetch>(
+                tokenDispatchConfig_, commonConfig_, syncWorkspaceLayout_, params_, g_winRankAddr_,
+                tokenDispatchScratch_, dispatchRange, donated.begin, donated.end);
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+    WriteGmByPassDCache(Aiv0UbReleaseFlag(), aiv0UbReleaseSeq_);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::CountWaveGmm2Tiles(
+    const ExpertTokenPosition& waveBegin, const ExpertTokenPosition& waveEnd, uint32_t startBlockIdx,
+    uint32_t& rawWaveTiles, uint32_t& denseWaveTiles) const
+{
+    rawWaveTiles = 0U;
+    denseWaveTiles = 0U;
+    if (IsSameExpertTokenPosition(waveBegin, waveEnd) || gmmExecutionConfig_.blockJob.totalJobs == 0U) {
+        return;
+    }
+    uint32_t lastExpertIdx = waveEnd.tokenIndexInExpert != 0U ? waveEnd.expertIdx : waveEnd.expertIdx - 1U;
+    uint64_t mGroups = 0U;
+    for (uint32_t expertIdx = waveBegin.expertIdx; expertIdx <= lastExpertIdx && expertIdx < moeExpertPerRank_;
+         ++expertIdx) {
+        uint32_t expertTokenCount = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
+                                                                     countWorkspace_, moeExpertPerRank_, expertIdx);
+        uint32_t partBegin = expertIdx == waveBegin.expertIdx ? waveBegin.tokenIndexInExpert : 0U;
+        uint32_t partEnd =
+            (expertIdx == waveEnd.expertIdx && waveEnd.tokenIndexInExpert != 0U) ? waveEnd.tokenIndexInExpert
+                                                                                 : expertTokenCount;
+        if (partEnd <= partBegin) {
+            continue;
+        }
+        mGroups += GetMGroupCountForRows(partEnd - partBegin, GMM1_TILE_M);
+    }
+    rawWaveTiles = CountCombineTilesForCore(static_cast<uint32_t>(mGroups) * gmm2TilesPerMGroup_, startBlockIdx,
+                                            gmmExecutionConfig_.blockJob.jobIndex,
+                                            gmmExecutionConfig_.blockJob.totalJobs);
+    const uint64_t validRows = waveEnd.globalTokenIndex - waveBegin.globalTokenIndex;
+    denseWaveTiles = validRows < mGroups * COMBINE_PREFIX_MIN_AVG_ROWS_PER_GROUP ? 0U : rawWaveTiles;
 }
 
 template <TemplateMegaMoeA8W8WaveTypeClass>
@@ -591,7 +741,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Advance
 template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm1Wave(
     ExpertTokenPosition& gmm1Position, ExpertLoopState& gmm1ExpertState, GMMAddrInfo& gmm1AddrInfo,
-    GmmRuntimeState& runtimeState)
+    GmmRuntimeState& runtimeState, void* persistentMmadContext)
 {
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
@@ -659,7 +809,7 @@ __aicore__ inline ExpertTokenPosition MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTyp
         RunGmm1GenericByWeightFormat<QuantOutType, ActivationType, QuantScaleOutType, GMM1_TILE_M, EPILOGUE_TILE_M,
                                      TopkWeightsPrefetch, GMM1_INTERLEAVED, true>(
             gmmExecutionConfig_, params_, epilogueOp_, gmm1AddrInfo, gmm1WaveProblemShape, waveTokenStartIndex,
-            runtimeState, gmm1Position.expertIdx, nullptr, isWholeExpert);
+            runtimeState, gmm1Position.expertIdx, persistentMmadContext, isWholeExpert);
 
         processedMGroupCount += problemMGroupCount;
         gmm1Position.tokenIndexInExpert = waveEndTokenIndexInExpert;
@@ -676,11 +826,39 @@ template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessGmm2Wave(
     ExpertTokenPosition& gmm2Position, const ExpertTokenPosition& waveEndPosition, ExpertLoopState& gmm2ExpertState,
     GMMAddrInfo& gmm2AddrInfo, GmmRuntimeState& runtimeState, int32_t& gmm2TileSequence,
-    uint32_t allCoreCombineExpertIndex, ExpertLoopState& allCoreCombineExpertState)
+    uint32_t allCoreCombineExpertIndex, ExpertLoopState& allCoreCombineExpertState, void* persistentMmadContext)
 {
     if constexpr (CombineQuantMode != COMBINE_NO_QUANT && g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
             return;
+        }
+    }
+
+    bool aiv0CombineActive = false;
+    uint32_t rawWaveTiles = 0U;
+    if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
+        if (aiv0CoopReachable_) {
+            uint32_t denseWaveTiles = 0U;
+            CountWaveGmm2Tiles(gmm2Position, waveEndPosition, runtimeState.startBlockIdx, rawWaveTiles, denseWaveTiles);
+            aiv0CombineActive = CountAiv0CombineTiles(denseWaveTiles) > 0U;
+            combineOrdinal_ = 0U;
+            gmm2AddrInfo.combineOrdinal = &combineOrdinal_;
+            gmm2AddrInfo.combineWaveTiles = denseWaveTiles;
+            if constexpr (g_coreType == AIC) {
+                gmm2AddrInfo.combinePrefix = false;
+                if (aiv0CombineActive) {
+                    DrainPendingAiv0UbRelease();
+                    ++aiv0UbReleaseSeq_;
+                }
+            } else {
+                gmm2AddrInfo.combinePrefix = aiv0CombineActive;
+                if (GetSubBlockIdx() == 0U && aiv0CombineActive) {
+                    ++aiv0UbReleaseSeq_;
+                    PipeBarrier<PIPE_ALL>();  // 等待本波末块 SwiGLU MTE3 落盘后再复用 AIV0 UB 做 Combine
+                }
+            }
+        } else {
+            gmm2AddrInfo.combinePrefix = false;
         }
     }
 
@@ -744,7 +922,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         RunGmm2ByMode<COMBINE_NO_QUANT, QuantOutType, ActivationType, Weight1Type, QuantScaleOutType, false, false,
                       GMM1_TILE_M, TopkWeightsPrefetch, false, GMM1_INTERLEAVED, true,
                       CombineQuantMode == COMBINE_NO_QUANT>(gmmExecutionConfig_, gmm2AddrInfo, gmm2WaveProblemShape,
-                                                            runtimeState, nullptr, isWholeExpert,
+                                                            runtimeState, persistentMmadContext, isWholeExpert,
                                                             gmm2Position.tokenIndexInExpert, &params_, tileSequence);
 
         gmm2Position.tokenIndexInExpert = waveEndTokenIndexInExpert;
@@ -760,6 +938,24 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
             ++gmm2Position.expertIdx;
             gmm2Position.tokenIndexInExpert = 0U;
+        }
+    }
+
+    if constexpr (CombineQuantMode == COMBINE_NO_QUANT) {
+        if (aiv0CoopReachable_) {
+            if constexpr (g_coreType == AIC) {
+                if (aiv0CombineActive) {
+                    aiv0UbReleasePending_ = true;
+                }
+            } else if (GetSubBlockIdx() == 0U) {
+                if (aiv0CombineActive) {
+                    PipeBarrier<PIPE_ALL>();  // 排空 AIV0 负责的所有 Combine MTE3 后再向 AIC 释放 UB
+                    WriteGmByPassDCache(Aiv0UbReleaseFlag(), aiv0UbReleaseSeq_);
+                } else {
+                    // 未参战的波仍须推进 AIV0 的单调 GMM2 tile 序号，保证跨波与 AIC/AIV1 严格对齐。
+                    gmm2TileSequence += static_cast<int32_t>(rawWaveTiles);
+                }
+            }
         }
     }
 }
@@ -821,7 +1017,43 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
  * DispatchTokenRange 执行搬运和 ready 发布；GMM1、Activation、GMM2 与 Combine 复用同一 WAVE 终点。
  */
 template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::RunGmm2AndCombineWave(
+    const ExpertTokenPosition& targetWaveEnd, ExpertTokenPosition& gmm2Position, ExpertLoopState& gmm2ExpertState,
+    GMMAddrInfo& gmm2AddrInfo, int32_t& vecSetSyncCom, int32_t& gmm2TileSequence, uint64_t& gmm2Count,
+    uint32_t& combineBeginExpertIndex, ExpertLoopState& combineExpertState, GMMAddrInfo& combineAddrInfo,
+    const CombineBufferConfig& combineBufferConfig, uint32_t allCoreCombineExpertIndex,
+    ExpertLoopState& allCoreCombineExpertState, void* persistentMmadContext)
+{
+    GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
+    ProcessGmm2Wave(gmm2Position, targetWaveEnd, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState, gmm2TileSequence,
+                    allCoreCombineExpertIndex, allCoreCombineExpertState, persistentMmadContext);
+    UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
+    if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
+        uint32_t combineEndExpertIndex = targetWaveEnd.expertIdx;
+        ProcessCombineExperts(combineBeginExpertIndex, combineEndExpertIndex, combineExpertState, combineAddrInfo,
+                              combineBufferConfig, allCoreCombineExpertIndex, allCoreCombineExpertState);
+        combineBeginExpertIndex = combineEndExpertIndex;
+    }
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
 __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessMoeExpertStages()
+{
+    if constexpr (g_coreType == AIC) {
+        if (aiv0CoopConfig_ && gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A8W8_NZ &&
+            gmmExecutionConfig_.groupedMatmulMode != GROUPED_MATMUL_MODE_A4W4_NZ) {
+            // 跨专家/跨 Wave 复用同一个 CatlassMxMatmul，避免每切片析构强制 FIX_S 排空流水。
+            PersistentNdBlockMmadContext persistentMmadContext;
+            ProcessMoeExpertStagesImpl(&persistentMmadContext);
+            return;
+        }
+    }
+    ProcessMoeExpertStagesImpl(nullptr);
+}
+
+template <TemplateMegaMoeA8W8WaveTypeClass>
+__aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::ProcessMoeExpertStagesImpl(
+    void* persistentMmadContext)
 {
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::MOE_GMM1_ACTIVATION);
@@ -834,7 +1066,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
         combineBufferConfig = InitCombineBuffers();
     }
-    PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    if (aiv0DispatchAssistEnabled_) {
+        PrepareMoeExpertTokenCountTable<true>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    } else {
+        PrepareMoeExpertTokenCountTable<false>(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    }
 
     GMMAddrInfo gmm1AddrInfo{};
     GMMAddrInfo gmm2AddrInfo{};
@@ -845,6 +1081,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertLoopState allCoreCombineExpertState = CreateExpertLoopState(commonConfig_);
     int32_t vecSetSyncCom = 0;
     int32_t gmm2TileSequence = 0;
+    aiv0UbReleaseSeq_ = 0;
+    aiv0UbReleasePending_ = false;
+    combineOrdinal_ = 0U;
     GmmRuntimeState gmm1RuntimeState{startBlockIdx_, vecSetSyncCom, gmm1PingPongIdx_};
 
     ExpertTokenPosition waveBeginPosition{};
@@ -853,6 +1092,9 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ExpertTokenPosition gmm2Position{};
     ExpertTokenPosition preparedWaveEndPosition{};
     bool hasPreparedWave = false;
+    const bool gmm2LagActive = aiv0CoopConfig_ && UsesA8W8Gmm2Lag(commonConfig_.tokenNum);
+    ExpertTokenPosition gmm2PendingWaveEnd{};
+    bool hasPendingGmm2Wave = false;
     uint32_t combineBeginExpertIndex = 0U;
     uint32_t allCoreCombineExpertIndex = moeExpertPerRank_;
 
@@ -876,12 +1118,36 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     }
 
     while (waveBeginPosition.expertIdx < moeExpertPerRank_) {
+        const bool assistActive = aiv0DispatchAssistEnabled_ && gmm1Count == 0U;
+        if (assistActive) {
+            if constexpr (g_coreType == AIV) {
+                if (GetSubBlockIdx() == 0U) {
+                    RunDispatchAssistAiv0(waveBeginPosition);
+                }
+            } else {
+                ++aiv0UbReleaseSeq_;
+                aiv0UbReleasePending_ = true;
+            }
+        }
+        if constexpr (g_coreType == AIC) {
+            if (aiv0CoopReachable_) {
+                gmm1AddrInfo.aiv0UbReleaseFlag = Aiv0UbReleaseFlag();
+                gmm1AddrInfo.aiv0UbReleaseExpected = aiv0UbReleaseSeq_;
+                gmm1AddrInfo.aiv0UbReleasePending = &aiv0UbReleasePending_;
+            } else {
+                gmm1AddrInfo.aiv0UbReleasePending = nullptr;
+            }
+        }
+
         const uint32_t waveStartBlockIndex = startBlockIdx_;
         ExpertTokenPosition waveEndPosition =
-            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState);
+            ProcessGmm1Wave(gmm1Position, gmm1ExpertState, gmm1AddrInfo, gmm1RuntimeState, persistentMmadContext);
         if constexpr (g_coreType == AIV) {
             if (GetSubBlockIdx() == 1U) {
-                waveEndPosition = hasPreparedWave ? preparedWaveEndPosition : DispatchNextWave(dispatchPosition);
+                waveEndPosition = hasPreparedWave
+                                      ? preparedWaveEndPosition
+                                      : (assistActive ? DispatchNextWaveWithAssist(dispatchPosition)
+                                                      : DispatchNextWave(dispatchPosition));
                 if (waveEndPosition.expertIdx < moeExpertPerRank_) {
                     preparedWaveEndPosition = DispatchNextWave(dispatchPosition);
                     hasPreparedWave = true;
@@ -893,18 +1159,27 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 }
             }
         }
+        if (assistActive) {
+            DrainPendingAiv0UbRelease();
+        }
         UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM1, ++gmm1Count);
         const uint32_t gmm1EndBlockIndex = startBlockIdx_;
 
-        GmmRuntimeState gmm2RuntimeState{startBlockIdx_, vecSetSyncCom, gmm2PingPongIdx_};
-        ProcessGmm2Wave(gmm2Position, waveEndPosition, gmm2ExpertState, gmm2AddrInfo, gmm2RuntimeState,
-                        gmm2TileSequence, allCoreCombineExpertIndex, allCoreCombineExpertState);
-        UpdateGmmLoopCount(gmmLoopCount_, LoopCountIndex::GMM2, ++gmm2Count);
-        if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
-            uint32_t combineEndExpertIndex = waveEndPosition.expertIdx;
-            ProcessCombineExperts(combineBeginExpertIndex, combineEndExpertIndex, combineExpertState, combineAddrInfo,
-                                  combineBufferConfig, allCoreCombineExpertIndex, allCoreCombineExpertState);
-            combineBeginExpertIndex = combineEndExpertIndex;
+        // 大 BS（>=4096）三角色整体 GMM2 滞后一拍：用下一波 GMM1 掩盖本波末块 SwiGLU 尾延迟。
+        if (gmm2LagActive) {
+            if (hasPendingGmm2Wave) {
+                RunGmm2AndCombineWave(gmm2PendingWaveEnd, gmm2Position, gmm2ExpertState, gmm2AddrInfo, vecSetSyncCom,
+                                      gmm2TileSequence, gmm2Count, combineBeginExpertIndex, combineExpertState,
+                                      combineAddrInfo, combineBufferConfig, allCoreCombineExpertIndex,
+                                      allCoreCombineExpertState, persistentMmadContext);
+            }
+            gmm2PendingWaveEnd = waveEndPosition;
+            hasPendingGmm2Wave = true;
+        } else {
+            RunGmm2AndCombineWave(waveEndPosition, gmm2Position, gmm2ExpertState, gmm2AddrInfo, vecSetSyncCom,
+                                  gmm2TileSequence, gmm2Count, combineBeginExpertIndex, combineExpertState,
+                                  combineAddrInfo, combineBufferConfig, allCoreCombineExpertIndex,
+                                  allCoreCombineExpertState, persistentMmadContext);
         }
 
         const bool hasNextWave = waveEndPosition.expertIdx < moeExpertPerRank_;
@@ -917,9 +1192,17 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         waveBeginPosition = waveEndPosition;
     }
 
+    if (hasPendingGmm2Wave) {
+        RunGmm2AndCombineWave(gmm2PendingWaveEnd, gmm2Position, gmm2ExpertState, gmm2AddrInfo, vecSetSyncCom,
+                              gmm2TileSequence, gmm2Count, combineBeginExpertIndex, combineExpertState,
+                              combineAddrInfo, combineBufferConfig, allCoreCombineExpertIndex,
+                              allCoreCombineExpertState, persistentMmadContext);
+    }
+
     if constexpr (!TopkWeightsPrefetch) {
         EndSync<GMM1_INTERLEAVED>(vecSetSyncCom, gmm1PingPongIdx_);
     }
+    DrainPendingAiv0UbRelease();
     gmm1PingPongIdx_ = 0;
     ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
 }
