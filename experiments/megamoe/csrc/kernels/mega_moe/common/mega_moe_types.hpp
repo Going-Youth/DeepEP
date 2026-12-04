@@ -117,10 +117,8 @@ struct GMMAddrInfo {
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     uint32_t gmm1OutRowStride = 0;
     void* routedA8W4Pipeline = nullptr;
-    // Arch35 W8A8 AIV0->AIV1 协作门控（仅 MegaMoeA8W8Wave 设置，其余路径保持默认空值）。
-    __gm__ int32_t* aiv0UbReleaseFlag = nullptr;
-    int32_t aiv0UbReleaseExpected = 0;
-    bool* aiv0UbReleasePending = nullptr;
+    // Arch35 W8A8 CombinePrefix 门控（仅 MegaMoeA8W8Wave 设置，其余路径保持默认空值）。
+    bool* combineFirstStorePending = nullptr;
     bool combinePrefix = false;
     uint32_t combineWaveTiles = 0U;
     uint32_t* combineOrdinal = nullptr;

@@ -79,9 +79,6 @@ uint64_t HostFlagElements(const MegaMoeTilingData& t)
             count += 4ULL * t.aicNum * MegaMoeImpl::INT_CACHELINE;
         }
     }
-    if (MegaMoeImpl::IsA8W8Aiv0CoopWorkspaceConfig(&t)) {
-        count += static_cast<uint64_t>(t.aicNum) * MegaMoeImpl::INT_CACHELINE;
-    }
     return count + uint64_t(t.scratchWaveSlots) * MegaMoeImpl::INT_CACHELINE;
 }
 

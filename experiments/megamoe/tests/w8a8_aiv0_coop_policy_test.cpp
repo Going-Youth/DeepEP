@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Huawei Technologies Co., Ltd.
 // Licensed under CANN Open Software License Agreement Version 2.0.
 
-#include <cassert>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "common/mega_moe_combine_policy.hpp"
@@ -12,78 +13,84 @@ namespace {
 
 using namespace MegaMoeImpl;
 
+inline void Require(bool cond, const char* expr, int line)
+{
+    if (!cond) {
+        std::fprintf(stderr, "Check failed at line %d: %s\n", line, expr);
+        std::abort();
+    }
+}
+
+#define CHECK_TRUE(expr) Require(static_cast<bool>(expr), #expr, __LINE__)
+
 void TestCombineOwnershipPartition()
 {
+    CHECK_TRUE(CountCombineTilesForCore(7U, 0U, 0U, 0U) == 0U);
     for (uint32_t waveTiles = 0U; waveTiles <= 64U; ++waveTiles) {
         const uint32_t aiv0Count = CountAiv0CombineTiles(waveTiles);
 #if DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP == 0
-        assert(aiv0Count == 0U);
+        CHECK_TRUE(aiv0Count == 0U);
 #else
-        if (waveTiles <= COMBINE_PREFIX_MIN_AIV1_TILES) {
-            assert(aiv0Count == 0U);
-        } else {
-            assert(aiv0Count >= 1U);
-            assert(aiv0Count <= waveTiles / 2U);
-            assert(waveTiles - aiv0Count >= COMBINE_PREFIX_MIN_AIV1_TILES);
-        }
+        CHECK_TRUE(aiv0Count == std::min(waveTiles / 2U, COMBINE_PREFIX_MAX_AIV0_TILES));
 #endif
-        uint32_t seen0 = 0U;
-        uint32_t seen1 = 0U;
-        for (uint32_t ordinal = 0U; ordinal < waveTiles; ++ordinal) {
-            const uint16_t owner = CombinePrefixOwner(ordinal, waveTiles);
-            assert(owner == 0U || owner == 1U);
-            if (ordinal == 0U) {
-                assert(owner == 1U);  // Lead tile always stays on AIV1
-            }
-            if (aiv0Count > 0U && ordinal >= waveTiles - (COMBINE_PREFIX_MIN_AIV1_TILES - 1U)) {
-                assert(owner == 1U);  // Final >= 4 tail tiles always stay on AIV1
-            }
-            if (owner == 0U) {
-                ++seen0;
-            } else {
-                ++seen1;
-            }
+        for (uint32_t ordinal = 0U; ordinal < aiv0Count; ++ordinal) {
+            CHECK_TRUE(CombinePrefixOwner(ordinal, waveTiles) == 0U);
         }
-        assert(seen0 == aiv0Count);
-        assert(seen0 + seen1 == waveTiles);
+        for (uint32_t ordinal = aiv0Count; ordinal < waveTiles; ++ordinal) {
+            CHECK_TRUE(CombinePrefixOwner(ordinal, waveTiles) == 1U);
+        }
     }
 }
 
 void TestMultiExpertWaveTileCountAndSequenceLockstep()
 {
     const uint32_t cores = 24U;
-    const std::vector<std::vector<uint32_t>> waveExpertTiles = {
-        {16U, 32U},      // 48 tiles total -> 2 per core (skipped)
-        {160U, 32U},     // 192 tiles total -> 8 per core (active when enabled)
-        {16U},           // 16 tiles total -> 0 or 1 per core (skipped)
-        {144U, 48U, 16U} // 208 tiles total -> 8 or 9 per core (active when enabled)
+    struct WaveSpec {
+        std::vector<uint32_t> expertTiles;
+        bool hotExpertFallback;
+    };
+    const std::vector<WaveSpec> waves = {
+        {{16U, 32U}, false},      // 2 tiles per core -> active (k0=1) when enabled
+        {{160U, 32U}, false},     // 8 tiles per core -> active (k0=4) when enabled
+        {{16U}, false},           // 0 or 1 tile per core -> inactive (k0=0)
+        {{192U}, true},           // hot-expert wave -> effectiveWaveTiles=0 fallback, sequence still advances by rawWaveTiles
+        {{144U, 48U, 16U}, false} // 8 or 9 tiles per core -> active again after hot fallback
     };
     for (uint32_t core = 0U; core < cores; ++core) {
         uint32_t start = 7U % cores;
         int32_t aicSeq = 0;
         int32_t aiv0Seq = 0;
         int32_t aiv1Seq = 0;
-        for (const auto& experts : waveExpertTiles) {
+        for (const auto& wave : waves) {
             uint32_t totalTiles = 0U;
-            for (uint32_t t : experts) {
+            for (uint32_t t : wave.expertTiles) {
                 totalTiles += t;
             }
             const uint32_t rawWaveTiles = CountCombineTilesForCore(totalTiles, start, core, cores);
-            const bool aiv0Active = CountAiv0CombineTiles(rawWaveTiles) > 0U;
+            const uint32_t effectiveWaveTiles = wave.hotExpertFallback ? 0U : rawWaveTiles;
+            const bool aiv0Active = CountAiv0CombineTiles(effectiveWaveTiles) > 0U;
             uint32_t ordinalAiv0 = 0U;
             uint32_t ordinalAiv1 = 0U;
             uint32_t curStart = start;
             uint32_t countedTiles = 0U;
-            for (uint32_t expertTiles : experts) {
+            uint32_t ownedBy0 = 0U;
+            uint32_t ownedBy1 = 0U;
+            for (uint32_t expertTiles : wave.expertTiles) {
                 const uint32_t first = (core + cores - curStart) % cores;
                 for (uint32_t loopIdx = first; loopIdx < expertTiles; loopIdx += cores) {
                     ++countedTiles;
                     ++aicSeq;
                     ++aiv1Seq;
                     if (aiv0Active) {
-                        (void)CombinePrefixOwner(ordinalAiv1++, rawWaveTiles);
+                        if (CombinePrefixOwner(ordinalAiv1++, effectiveWaveTiles) == 1U) {
+                            ++ownedBy1;
+                        }
                         ++aiv0Seq;
-                        (void)CombinePrefixOwner(ordinalAiv0++, rawWaveTiles);
+                        if (CombinePrefixOwner(ordinalAiv0++, effectiveWaveTiles) == 0U) {
+                            ++ownedBy0;
+                        }
+                    } else {
+                        ++ownedBy1;
                     }
                 }
                 curStart = (curStart + expertTiles) % cores;
@@ -91,74 +98,39 @@ void TestMultiExpertWaveTileCountAndSequenceLockstep()
             if (!aiv0Active) {
                 aiv0Seq += static_cast<int32_t>(rawWaveTiles);
             }
-            assert(countedTiles == rawWaveTiles);
-            assert(aicSeq == aiv0Seq);
-            assert(aicSeq == aiv1Seq);
+            CHECK_TRUE(countedTiles == rawWaveTiles);
+            CHECK_TRUE(ownedBy0 + ownedBy1 == rawWaveTiles);
+            CHECK_TRUE(aicSeq == aiv0Seq);
+            CHECK_TRUE(aicSeq == aiv1Seq);
             start = curStart;
         }
     }
 }
 
-void TestDispatchAssistPartition()
+void TestAdmissionAndHalfWaveGate()
 {
-    for (uint32_t begin = 0U; begin <= 512U; begin += 37U) {
-        for (uint32_t len = 0U; len <= 512U; len += 29U) {
-            const uint32_t end = begin + len;
-            for (uint32_t firstEnd : {0U, begin, begin + len / 3U, begin + len / 2U, end, end + 128U}) {
-                const DispatchAssistRows d = GetDispatchAssistRows(begin, end, firstEnd);
-                assert(d.begin == begin);
-                assert(d.end >= d.begin && d.end <= end);
-#if DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP == 0
-                assert(d.end == d.begin);
-#else
-                if (firstEnd <= begin || len == 0U) {
-                    assert(d.end == d.begin);
-                } else {
-                    const uint32_t stop = end < firstEnd ? end : firstEnd;
-                    assert(d.end - d.begin == (stop - begin) / 2U);
-                }
-#endif
-                // AIV0 covers [d.begin, d.end); AIV1 covers [begin, d.begin) U [d.end, end)
-                const uint32_t totalCovered = (d.begin - begin) + (d.end - d.begin) + (end - d.end);
-                assert(totalCovered == len);
-            }
-        }
-    }
-}
+    CHECK_TRUE(!HasReachableAiv0CoopWork(0U, 8U, 6U, 8U, 0U, 24U, 16U, 36U));
+    CHECK_TRUE(!HasReachableAiv0CoopWork(1024U, 8U, 6U, 2U, 0U, 36U, 16U, 36U));
+    CHECK_TRUE(!HasReachableAiv0CoopWork(4095U, 8U, 6U, 2U, 0U, 36U, 16U, 36U));
+    CHECK_TRUE(!HasReachableAiv0CoopWork(4096U, 8U, 6U, 8U, 0U, 6U, 6U, 36U));   // 36 <= 36 (T <= 1)
+    CHECK_TRUE(!HasReachableAiv0CoopWork(8192U, 8U, 6U, 2U, 0U, 18U, 16U, 36U)); // R06: seg/wave = 0.67 > 0.5
+    CHECK_TRUE(!HasReachableAiv0CoopWork(8192U, 8U, 6U, 1U, 0U, 18U, 16U, 36U)); // E06: seg/wave = 1.33 > 0.5
+    CHECK_TRUE(!HasReachableAiv0CoopWork(UINT64_MAX, 2U, UINT64_MAX, 1U, 0U, 4U, 16U, 36U));
 
-void TestStartupGroupAndReachability()
-{
-    // Under GemmIdentityBlockSwizzle<3, 0>, nTiles = 4, cores = 24:
-    // band 0 (groups 0,1,2) has first tasks 0,1,2 < 24 -> true
-    // band 1 (groups 3,4,5) has first tasks 12,13,14 < 24 -> true
-    // band 2 (groups 6,7,8) has first tasks 24,25,26 >= 24 -> false
-    for (uint32_t g = 0U; g < 6U; ++g) {
-        assert(IsStartupGmm1Group(g, 9U, 4U, 0U, 24U));
-    }
-    for (uint32_t g = 6U; g < 9U; ++g) {
-        assert(!IsStartupGmm1Group(g, 9U, 4U, 0U, 24U));
-    }
-
-    // Truly unreachable Decode (BS=4, EP=8, topK=6 => maxRankRows=192 < minWaveMGroups(8)*32=256)
-    const bool unreachableDecode = HasReachableAiv0CoopWork(4U, 8U, 6U, 8U, 4U * 8U * 6U, 12U, 16U, 24U);
-    assert(!unreachableDecode);
-    // Low H/I shape where mGroupsPerWave(6) < minWaveMGroups(8) and BS < 4096 => unreachable
-    const bool unreachableLowRatio = HasReachableAiv0CoopWork(1024U, 8U, 6U, 8U, 1024U * 8U * 6U, 6U, 16U, 24U);
-    assert(!unreachableLowRatio);
-    const bool largePrefill = HasReachableAiv0CoopWork(4096U, 8U, 6U, 8U, 4096U * 8U * 6U, 12U, 16U, 24U);
-    const bool midPrefillHighRatio = HasReachableAiv0CoopWork(1024U, 8U, 6U, 8U, 1024U * 8U * 6U, 12U, 16U, 24U);
+    const bool e01 = HasReachableAiv0CoopWork(4096U, 8U, 6U, 2U, 0U, 18U, 28U, 36U);  // seg/wave = 0.33 <= 0.5
+    const bool e04 = HasReachableAiv0CoopWork(4096U, 8U, 6U, 2U, 0U, 12U, 16U, 36U);  // seg/wave = 0.50 <= 0.5
+    const bool cappedOverflow = HasReachableAiv0CoopWork(4096U, UINT64_MAX, UINT64_MAX, 1U, 100U, 4U, 16U, 36U);
 #if DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP == 0
-    assert(!largePrefill);
-    assert(!midPrefillHighRatio);
-    assert(!UsesA8W8Gmm2Lag(4096U));
-    assert(!UsesA8W8DispatchAssistAtRuntime(4096U));
+    CHECK_TRUE(!e01);
+    CHECK_TRUE(!e04);
+    CHECK_TRUE(!cappedOverflow);
+    CHECK_TRUE(!UsesA8W8Gmm2Lag(4096U));
 #else
-    assert(largePrefill);
-    assert(midPrefillHighRatio);
-    assert(!UsesA8W8Gmm2Lag(4095U));
-    assert(UsesA8W8Gmm2Lag(4096U));
-    assert(!UsesA8W8DispatchAssistAtRuntime(4095U));
-    assert(UsesA8W8DispatchAssistAtRuntime(4096U));
+    CHECK_TRUE(e01);
+    CHECK_TRUE(e04);
+    CHECK_TRUE(cappedOverflow);
+    CHECK_TRUE(!UsesA8W8Gmm2Lag(4095U));
+    CHECK_TRUE(UsesA8W8Gmm2Lag(4096U));
 #endif
 }
 
@@ -168,8 +140,7 @@ int main()
 {
     TestCombineOwnershipPartition();
     TestMultiExpertWaveTileCountAndSequenceLockstep();
-    TestDispatchAssistPartition();
-    TestStartupGroupAndReachability();
+    TestAdmissionAndHalfWaveGate();
     std::printf("PASS w8a8_aiv0_coop_policy (enabled=%d)\n", DEEPEP_MEGAMOE_W8A8_ENABLE_AIV0_COOP);
     return 0;
 }
