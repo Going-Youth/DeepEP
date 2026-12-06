@@ -15,6 +15,7 @@
 
 #if defined(__CCE_AICORE__) || defined(__NPU_ARCH__) || defined(__DAV_C310_CUBE__) || defined(__DAV_C310_VEC__)
 #define MEGA_MOE_POLICY_INLINE __aicore__ inline
+#define MEGA_MOE_POLICY_DEVICE_BUILD 1
 #else
 #define MEGA_MOE_POLICY_INLINE inline
 #endif
@@ -86,7 +87,7 @@ MEGA_MOE_POLICY_INLINE bool HasReachableAiv0CoopWork(uint64_t tokenNum, uint64_t
         return false;
     }
     if (epWorldSize > 1U) {
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(MEGA_MOE_POLICY_DEVICE_BUILD)
         unsigned __int128 expectedRankRows =
             static_cast<unsigned __int128>(tokenNum) * static_cast<unsigned __int128>(topK);
         if (maxOutputSize > 0U && expectedRankRows > static_cast<unsigned __int128>(maxOutputSize)) {
@@ -113,5 +114,6 @@ MEGA_MOE_POLICY_INLINE bool HasReachableAiv0CoopWork(uint64_t tokenNum, uint64_t
 
 }  // namespace MegaMoeImpl
 
+#undef MEGA_MOE_POLICY_DEVICE_BUILD
 #undef MEGA_MOE_POLICY_INLINE
 #endif  // MEGA_MOE_COMBINE_POLICY_H
