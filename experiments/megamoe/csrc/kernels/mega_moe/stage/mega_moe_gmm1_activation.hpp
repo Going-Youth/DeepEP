@@ -231,10 +231,6 @@ __aicore__ inline void Gmm1AicMmadGeneric(WorkSet& workSet, const GMMAddrInfo& g
         } else if (vecSetSyncCom != 0) {
             WaitForVector();
         }
-        if (gmmAddrInfo.combineFirstStorePending != nullptr && *gmmAddrInfo.combineFirstStorePending) {
-            AscendC::CrossCoreWaitFlag<SYNC_AIC_AIV_MODE, PIPE_FIX>(INPUT_UB_FREE_FLAG);
-            *gmmAddrInfo.combineFirstStorePending = false;
-        }
 
         Gmm1AicMmadTileToUbGeneric<BlockMmad, IsGmm1Interleaved>(
             blockMmad, config, workSet.gmB, workSet.gmScaleB, workSet.gmBias, actualShape, nLoc, kLoc, gmBlockA,

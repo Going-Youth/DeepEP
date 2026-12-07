@@ -62,6 +62,11 @@ struct GMMAddrInfo {
     __gm__ int32_t* sharedExpertGmm2TileCounter;
     // 仅 Wave 调试采集设置；其他调用保持空指针。
     OptimizedAscendTimerDevice* timer = nullptr;
+    // Arch35 W8A8 CombinePrefix 门控（仅 MegaMoeA8W8Wave 设置，其余路径保持默认空值）。
+    bool* combineFirstStorePending = nullptr;
+    bool combinePrefix = false;
+    uint32_t combineWaveTiles = 0U;
+    uint32_t* combineOrdinal = nullptr;
     // 仅非量化、非prefetch的routed Wave启用；GM计数此时表示issued而非completed。
     bool gmm1AsyncCompletion = false;
     // 完整专家行数，不是当前wave/slice的M；0表示未知，缓存策略保持默认。

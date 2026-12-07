@@ -121,7 +121,7 @@ __aicore__ inline void Gmm2ExecGeneric(Scheduler& scheduler, const GMMAddrInfo& 
                                                                             rowOffsetInExpert, gmTileSequence);
         }
     } else if constexpr (NotifyCombineTileReady) {
-        if (GetSubBlockIdx() == 1U) {
+        if (GetSubBlockIdx() == 1U || (GetSubBlockIdx() == 0U && gmmAddrInfo.combinePrefix)) {
             using MakeLayoutC = typename KernelConfig::MakeLayoutC;
             CombineTokenRange<ElementC, MakeLayoutC>(workSet.scheduler, workSet.gmC, *params, gmmAddrInfo,
                                                      *gmTileSequence, config, startLoopIdx, tileNum);

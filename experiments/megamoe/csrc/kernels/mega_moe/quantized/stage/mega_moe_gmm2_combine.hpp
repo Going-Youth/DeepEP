@@ -28,6 +28,7 @@
 #include "tensor_api/tensor.h"
 #include "adv_api/reduce/reduce.h"
 #include "../common/mega_moe_gmm_common.hpp"
+#include "../../common/mega_moe_combine_policy.hpp"
 #include "../common/mega_moe_utils.hpp"
 #include "../../common/mega_moe_mxfp8_utils.hpp"
 #include "../../mc2_common/quantize_functions.hpp"
@@ -358,6 +359,15 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
                                          uint32_t startLoopIdx, uint32_t tileNum)
 {
     for (uint32_t loopIdx = startLoopIdx; loopIdx < tileNum; loopIdx += config.blockNum) {
+        int32_t expectedReadySequence = gmTileSequence + 1;
+        gmTileSequence = expectedReadySequence;
+        if (gmmAddrInfo.combinePrefix) {
+            const uint16_t owner =
+                MegaMoeImpl::CombinePrefixOwner((*gmmAddrInfo.combineOrdinal)++, gmmAddrInfo.combineWaveTiles);
+            if (owner != GetSubBlockIdx()) {
+                continue;
+            }
+        }
         auto blockCoord = scheduler.GetBlockCoord(loopIdx);
         auto actualShape = scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
@@ -365,7 +375,6 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
         OptimizedAscendTimerTileScope tileTimer(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE, mLoc, nLoc,
                                                 Get<M_VALUE>(actualShape));
 
-        int32_t expectedReadySequence = gmTileSequence + 1;
         {
             OptimizedAscendTimerWaitScope wait(gmmAddrInfo.timer, OptimizedAscendTimer::AIV_COMBINE_WAIT);
             WaitUntilGmFlagAtLeast(gmmAddrInfo.gmmToEpilogueFlag, expectedReadySequence);
@@ -392,7 +401,6 @@ __aicore__ inline void CombineTokenRange(Scheduler& scheduler, TensorC& l0cOutGm
                                                                     L1_TILE_N, params);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(0);
-        gmTileSequence = expectedReadySequence;
     }
 }
 
