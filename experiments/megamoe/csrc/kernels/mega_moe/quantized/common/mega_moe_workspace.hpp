@@ -25,6 +25,7 @@ struct WorkspaceInfo {
     GM_ADDR activationQuantDataPtr;
     GM_ADDR activationQuantScalePtr;
     GM_ADDR expertRevTokenNumsPtr;
+    GM_ADDR expertMaxRankCountsPtr{nullptr};
     GM_ADDR metaInfoPtr;
     GM_ADDR flagActivationToGmm2Ptr;
     GM_ADDR flagDispatchToGmm1Ptr;
@@ -88,7 +89,13 @@ private:
             Ops::Base::CeilAlign(tilingData->moeExpertPerRank, static_cast<uint32_t>(INT_CACHELINE)));
         int64_t blockMajorCountBytes =
             blockMajorCountStride * static_cast<int64_t>(sizeof(int32_t)) * tilingData->aicNum;
-        workspaceSize += Ops::Base::CeilAlign(blockMajorCountBytes, ALIGN_512);
+        const int64_t alignedCountBytes = Ops::Base::CeilAlign(blockMajorCountBytes, ALIGN_512);
+        workspaceSize += alignedCountBytes;
+        if (tilingData->groupedMatmulMode == GROUPED_MATMUL_MODE_GENERAL) {
+            // 与 expertRevTokenNumsPtr 同跨度（每 AIC 按 cache line 对齐），保存各专家最大单源 rank 接收行数。
+            expertMaxRankCountsPtr = base + workspaceSize;
+            workspaceSize += alignedCountBytes;
+        }
 
         metaInfoPtr = base + workspaceSize;
         workspaceSize += Ops::Base::CeilAlign(tilingData->maxOutputSize * ALIGN_32, ALIGN_512);

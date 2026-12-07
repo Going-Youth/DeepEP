@@ -591,8 +591,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::CountWa
     }
     const uint64_t halfWaveGroups = static_cast<uint64_t>(mGroupsPerWave_) / 2U;
     constexpr uint64_t kSegmentSlackGroups = 1U;
-    const uint64_t expertRowThreshold = (halfWaveGroups + kSegmentSlackGroups) * static_cast<uint64_t>(GMM1_TILE_M) *
-                                        static_cast<uint64_t>(worldSize_);
+    const uint64_t singleRankRowThreshold =
+        (halfWaveGroups + kSegmentSlackGroups) * static_cast<uint64_t>(GMM1_TILE_M);
     bool hasHotExpert = false;
     uint32_t lastExpertIdx = waveEnd.tokenIndexInExpert != 0U ? waveEnd.expertIdx : waveEnd.expertIdx - 1U;
     uint64_t mGroups = 0U;
@@ -607,8 +607,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::CountWa
         if (partEnd <= partBegin) {
             continue;
         }
-        if (worldSize_ > 1U && static_cast<uint64_t>(expertTokenCount) > expertRowThreshold) {
-            hasHotExpert = true;
+        if (worldSize_ > 1U && !hasHotExpert) {
+            uint32_t maxRankCount = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertMaxRankCountsPtr,
+                                                                     countWorkspace_, moeExpertPerRank_, expertIdx);
+            if (static_cast<uint64_t>(maxRankCount) > singleRankRowThreshold) {
+                hasHotExpert = true;
+            }
         }
         mGroups += GetMGroupCountForRows(partEnd - partBegin, GMM1_TILE_M);
     }
@@ -880,7 +884,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     DispatchBuffInit();
     CombineBufferConfig combineBufferConfig{};
 
-    PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
+    PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_,
+                                    combinePrefixEnabled_);
     if constexpr (g_coreType == AIC) {
         // count 表是阶段级依赖；AIV0 在下方进入其逐专家准备前等待，AIV1 是表的生产者。
         WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);

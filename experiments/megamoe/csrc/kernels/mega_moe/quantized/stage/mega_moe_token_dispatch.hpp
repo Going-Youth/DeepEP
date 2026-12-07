@@ -708,13 +708,41 @@ __aicore__ inline void LoadMteExpertCounts(const MoeStageCommonConfig& common, c
     }
 }
 
+/*
+ * 从 inclusive prefix 表按相邻源 rank 前缀差提取每个本地专家的最大单源 rank 接收行数，
+ * 与 ComputeExpertCountTablesVF 一致按 maxOutputSize 裁剪溢出尾部。
+ */
+__aicore__ inline void ComputeExpertMaxRankCounts(LocalTensor<int32_t> cumsumTensor,
+                                                  LocalTensor<int32_t> maxRankCountTensor, uint32_t expertCount,
+                                                  uint32_t worldSize, uint32_t maxOutputSize)
+{
+    uint32_t prevPrefix = 0U;
+    for (uint32_t expertIdx = 0U; expertIdx < expertCount; ++expertIdx) {
+        uint32_t maxSegment = 0U;
+        const uint32_t expertBase = expertIdx * worldSize;
+        for (uint32_t rankIdx = 0U; rankIdx < worldSize; ++rankIdx) {
+            uint32_t curPrefix = static_cast<uint32_t>(cumsumTensor.GetValue(expertBase + rankIdx));
+            if (curPrefix > maxOutputSize) {
+                curPrefix = maxOutputSize;
+            }
+            const uint32_t segment = curPrefix > prevPrefix ? (curPrefix - prevPrefix) : 0U;
+            if (segment > maxSegment) {
+                maxSegment = segment;
+            }
+            prevPrefix = curPrefix;
+        }
+        maxRankCountTensor.SetValue(expertIdx, static_cast<int32_t>(maxSegment));
+    }
+}
+
 // Wave 进入逐专家流水前一次准备完整 count 表；每个物理 block 只发布一次 ready。
 // W4 Wave-ahead 路径同时将 prefix 持久化到 GM，避免后续 Activation 覆盖 UB 后丢失 Dispatch 状态。
 template <bool NeedCumsumReload = false, bool PublishOccupancy = false, typename ActivationType>
 __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfig& common,
                                                        const BlockWorkspaceContext& countWorkspace,
                                                        const Params& params,
-                                                       TokenDispatchScratch<ActivationType>& scratch)
+                                                       TokenDispatchScratch<ActivationType>& scratch,
+                                                       bool publishMaxRankCounts = false)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -779,6 +807,20 @@ __aicore__ inline void PrepareMoeExpertTokenCountTable(const MoeStageCommonConfi
                     {1U, rawCountElementCount * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
     }
     SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    if (publishMaxRankCounts && common.moeExpertPerRank > 0U &&
+        params.workspaceInfo.expertMaxRankCountsPtr != nullptr) {
+        // expertRevTokenNumsPtr 搬出已由上方 MTE3->S 完成，后续 ExportCompactExpertTokenCounts 会从 GM 重载，
+        // 就地复用 expertTokenNumsOutTensor 暂存各专家最大单源 rank 接收行数，不增加 UB 占用。
+        ComputeExpertMaxRankCounts(scratch.cumsumInfoTensor, scratch.expertTokenNumsOutTensor, common.moeExpertPerRank,
+                                   common.worldSize, static_cast<uint32_t>(params.tilingData->maxOutputSize));
+        SyncFuncStatic<AscendC::HardEvent::S_MTE3, SYNC_EVENT_ID2>();
+        GlobalTensor<int32_t> expertMaxRankCountsGm;
+        expertMaxRankCountsGm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.expertMaxRankCountsPtr));
+        DataCopyPad(expertMaxRankCountsGm[countOffset], scratch.expertTokenNumsOutTensor,
+                    {1U, common.moeExpertPerRank * static_cast<uint32_t>(sizeof(int32_t)), 0U, 0U, 0U});
+        SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID2>();
+    }
 
     __gm__ int32_t* countTableReady =
         reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.flagSendCntCalToUpdParamsPtr) +
